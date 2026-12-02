@@ -1,0 +1,5 @@
+{
+    "name": "sw1",
+    "hosts": ["serv1", "serv2", "serv3"],
+
+}

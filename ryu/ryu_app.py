@@ -9,7 +9,7 @@ from ryu.lib.packet import ethernet, arp, ipv4, packet
 vIP = "10.0.0.100"
 vMAC = "00:00:00:00:00:fe"
 
-CATCH_ALL_CKE_CKE = 1
+CATCH_ALL_CKE = 1
 VIP_CKE = 2
 VMAC_CKE = 3
 VIP_ARP_CKE = 4
@@ -145,13 +145,14 @@ class LoadBalancer(app_manager.RyuApp):
         self.self._add_flow(datapath, match_vMAC, 10, actions, cookie=VMAC_CKE)
         self.self._add_flow(datapath, match_vIP_ARP, 10, actions, cookie=VIP_ARP_CKE)
 
-        log_msg = "SWITCH-FEATURES HANDLER: ADDED DEFAULT FLOWS"
-        self.logger.info(log_msg)
-
         #self.self._add_flow(datapath, match_FIN, 10, actions, cookie=FIN)
         #self.self._add_flow(datapath, match_FINACK, 10, actions, cookie=FINACK)
         #self.self._add_flow(datapath, match_RST, 10, actions, cookie=RST)
         #self.self._add_flow(datapath, match_RSTACK, 10, actions, cookie=RSTACK)
+
+        log_msg = "SWITCH-FEATURES HANDLER: ADDED DEFAULT FLOWS"
+        self.logger.info(log_msg)
+
 
     #PACKET-IN scenarios:
         #client ARP for Virtual IP:
@@ -206,6 +207,20 @@ class LoadBalancer(app_manager.RyuApp):
 
                 log_msg = "--> YES SRV PORT for: (%s, %s) -> WRITING FLOWS"
                 self.logger.info(log_msg, src_mac, src_ip)
+
+        #client to VIP or VMAC
+        if msg.cookie == VIP or msg.cookie == VMAC:
+            connection = connections.get(src_mac)
+            if connection is None:
+                connection = add_connection(in_port, src_mac, 
+                                            src_ip)
+            
+            srv_port = srv_ports.get(src_mac)
+            if srv_port is None:
+                out_port = ofproto.OFPP_FLOOD
+            else:
+                out_port = srv_port
+                write_srv_client_flows(connection)
 
             actions = [parser.OFPActionOutput(out_port)]
             out_data = msg.data

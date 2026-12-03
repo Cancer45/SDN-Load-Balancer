@@ -12,6 +12,7 @@ class CustomNet(Topo):
     def build(self, n=8):
         clients = (n/2, 1)
         servers = (n/2, 11)
+
         self.srv_macs = [ "02:00:00:00:00:01",  "02:00:00:00:00:02",
                          "02:00:00:00:00:03",  "02:00:00:00:00:04" ]
 

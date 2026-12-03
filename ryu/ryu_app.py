@@ -48,25 +48,29 @@ class LoadBalancer(app_manager.RyuApp):
             return (eth_pkt.src, ip_pkt.src,
                     eth_pkt.dst, ip_pkt.dst)
 
-    def _arp_exchange(src_mac=vMAC, src_ip=vIP, dst_mac, dst_ip, req=False):
-        ethernet_arp = ethernet.ethernet(dst=dst_mac,
+    def _arp_exchange(dst_mac, dst_ip, src_mac=vMAC, src_ip=vIP, req=False):
+        if req:
+            opcode = arp.ARP_REQUEST
+            eth_dst = "ff:ff:ff:ff:ff:ff"
+            arp_dst_mac = "00::00::00::00::00::00"
+        else:
+            opcode = arp.ARP_REPLY
+            eth_dst = dst_mac
+            arp_dst_mac = dst_mac
+
+        ethernet_arp = ethernet.ethernet(dst=eth_dst,
                               src=src_mac,
                               ethertype=ether.ETH_TYPE_ARP)
 
-        if req:
-            opcode = arp.ARP_REQUEST
-        else:
-            opcode = arp.ARP_REPLY
-
         arp_pkt = arp.arp(hwtype=arp.ARP_HW_TYPE_ETHERNET, proto=ether.ETH_TYPE_IP,
                             hlen=ETH_LEN, plen=IPV4_LEN, opcode=opcode,
-                            src_mac=vMAC, src_ip=dst_ip,
-                            dst_mac=src_mac, dst_ip=src_ip)
+                            src_mac=src_mac, src_ip=src_ip,
+                            dst_mac=arp_dst_mac, dst_ip=dst_ip)
 
         pkt = packet.Packet()
         pkt.add_protocol(ethernet_reply)
         pkt.add_protocol(arp_reply)
-        pkt.serialize()
+        return pkt.serialize()
 
     def _add_flow(datapath, match, priority, actions, cookie=0):
         ofproto = datapath.ofproto
@@ -188,6 +192,7 @@ class LoadBalancer(app_manager.RyuApp):
             log_msg = "--> PKT for VIP/VMAC"
             self.logger.info(log_msg)
 
+            #new connection if no existing
             connection = self.connections.get(src_mac)
             if connection is None:
                 connection = self._add_connection(in_port, src_mac, 
@@ -196,31 +201,19 @@ class LoadBalancer(app_manager.RyuApp):
                 self.logger.info(log_msg, src_mac, src_ip)
             
             srv_port = self.srv_ports.get(connection["srv_mac"])
+            #flood (out of all ports) if srv port unknown
             if srv_port is None:
                 out_port = ofproto.OFPP_FLOOD
 
                 log_msg = "--> NO SRV PORT for: (%s, %s) -> FLOODING"
                 self.logger.info(log_msg, src_mac, src_ip)
+            #write flows and packet out to srv if srv port known
             else:
                 out_port = srv_port
                 self._write_srv_client_flows(datapath, connection)
 
                 log_msg = "--> YES SRV PORT for: (%s, %s) -> WRITING FLOWS"
                 self.logger.info(log_msg, src_mac, src_ip)
-
-        #client to VIP or VMAC
-        if msg.cookie == VIP or msg.cookie == VMAC:
-            connection = connections.get(src_mac)
-            if connection is None:
-                connection = add_connection(in_port, src_mac, 
-                                            src_ip)
-            
-            srv_port = srv_ports.get(src_mac)
-            if srv_port is None:
-                out_port = ofproto.OFPP_FLOOD
-            else:
-                out_port = srv_port
-                write_srv_client_flows(connection)
 
             actions = [parser.OFPActionOutput(out_port)]
             out_data = msg.data
@@ -234,22 +227,11 @@ class LoadBalancer(app_manager.RyuApp):
             log_msg = "--> ARP(VIP) PKT from (%s, %s)"
             self.logger.info(log_msg, src_mac, src_ip)
 
-            ethernet_reply = ethernet.ethernet(dst=src_mac,
-                                  src=vMAC,
-                                  ethertype=ether.ETH_TYPE_ARP)
+            arp_reply = self._arp_exchange(src_mac, src_ip, vMAC, 
+                                           vIP, False):
 
-            arp_reply = arp.arp(hwtype=arp.ARP_HW_TYPE_ETHERNET, proto=ether.ETH_TYPE_IP,
-                                hlen=ETH_LEN, plen=IPV4_LEN, opcode=arp.ARP_REPLY,
-                                src_mac=vMAC, src_ip=dst_ip,
-                                dst_mac=src_mac, dst_ip=src_ip)
-
-            reply = packet.Packet()
-            reply.add_protocol(ethernet_reply)
-            reply.add_protocol(arp_reply)
-            reply.serialize()
-
-            actions = [parser.OFPActionOutput(in_port)]
-            out_data = reply.data
+            out_actions = [parser.OFPActionOutput(in_port)]
+            out_data = arp_reply.data
 
             log_msg = "--> ARP reply OUT to (%s, %s)"
             self.logger.info(log_msg, src_mac, src_ip)

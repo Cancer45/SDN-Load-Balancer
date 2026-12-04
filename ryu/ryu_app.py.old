@@ -1,0 +1,295 @@
+from ryu.base import app_manager
+from ryu.controller import ofp_event
+from ryu.controller.handler import CONFIG_DISPATCHER, MAIN_DISPATCHER
+from ryu.controller.handler import set_ev_cls
+from ryu.ofproto import ofproto_v1_3
+from ryu.ofproto import ether
+from ryu.lib.packet import ethernet, arp, ipv4, packet
+
+vIP = "10.0.0.100"
+vMAC = "00:00:00:00:00:fe"
+
+CATCH_ALL_CKE = 1
+VIP_CKE = 2
+VMAC_CKE = 3
+VIP_ARP_CKE = 4
+
+ETH_LEN = 6
+IPV4_LEN = 4
+
+FIN = 1
+FINACK = 17
+RST = 4
+RSTACK = 20
+
+class LoadBalancer(app_manager.RyuApp):
+    OFP_VERSIONS = [ofproto_v1_3.OFP_VERSION]
+
+    def __init__(self, *args, **kwargs):
+        super(LoadBalancer, self).__init__(*args, **kwargs)
+        self.srv_macs = [ "02:00:00:00:00:01",  "02:00:00:00:00:02",
+                         "02:00:00:00:00:03",  "02:00:00:00:00:04" ]
+        self.srv_ips = [ "10.0.0.11", "10.0.0.12",
+                        "10.0.0.13", "10.0.0.14" ]
+        self.srv_count = len(srv_macs)
+
+        self.srv_ports = {}
+
+        self.connections = {}
+        self.conn_count = 0
+
+    def _get_pkt_info(pkt):
+        eth_pkt = pkt.get_protocol(ethernet.ethernet)
+        arp_pkt = pkt.get_protocol(arp.arp)
+        ip_pkt = pkt.get_protocol(ipv4.ipv4)
+
+        ethertype = eth_pkt.ethertype
+
+        if arp_pkt:
+            return (eth_pkt.src, arp_pkt.src_ip,
+                    eth_pkt.dst, arp_pkt.dst_ip, ethertype) 
+        else:
+            return (eth_pkt.src, ip_pkt.src,
+                    eth_pkt.dst, ip_pkt.dst, ethertype)
+
+    def _arp_exchange(dst_mac, dst_ip, src_mac=vMAC, src_ip=vIP, req=False):
+        if req:
+            opcode = arp.ARP_REQUEST
+            eth_dst = "ff:ff:ff:ff:ff:ff"
+            arp_dst_mac = "00::00::00::00::00::00"
+        else:
+            opcode = arp.ARP_REPLY
+            eth_dst = dst_mac
+            arp_dst_mac = dst_mac
+
+        ethernet_arp = ethernet.ethernet(dst=eth_dst,
+                              src=src_mac,
+                              ethertype=ether.ETH_TYPE_ARP)
+
+        arp_pkt = arp.arp(hwtype=arp.ARP_HW_TYPE_ETHERNET, proto=ether.ETH_TYPE_IP,
+                            hlen=ETH_LEN, plen=IPV4_LEN, opcode=opcode,
+                            src_mac=src_mac, src_ip=src_ip,
+                            dst_mac=arp_dst_mac, dst_ip=dst_ip)
+
+        pkt = packet.Packet()
+        pkt.add_protocol(ethernet_reply)
+        pkt.add_protocol(arp_reply)
+        return pkt.serialize()
+
+    def _add_flow(datapath, match, actions, priority=0,
+                  cookie=0, i_time=0, table_id=0, goto=0, apply_later=False):
+        ofproto = datapath.ofproto
+        parser = datapath.ofproto_parser
+
+        if table_id > goto: return -1
+
+        if apply_later:
+            action_app = ofproto.OFPIT_WRITE_ACTIONS
+        else:
+            action_app = ofproto.OFPIT_APPLY_ACTIONS
+
+        inst = [parser.OFPInstructionActions(action_app, actions)]
+        if goto:
+            inst.append(OFPInstructionGotoTable(table_id=goto)
+
+        mod = parser.OFPFlowMod(datapath=datapath, cookie=cookie, 
+                                idle_timeout=i_time, priority=priority,
+                                match=match, instructions=inst)
+
+        datapath.send_msg(mod)
+
+    def _remove_flow(datapath, match, cookie=0, table_id=0):
+        ofproto = datapath.ofproto
+        mod = parser.OFPFlowMod(
+            datapath=datapath,
+            table_id=table_id,
+            command=ofproto.OFPFC_DELETE,
+            out_port=ofproto.OFPP_ANY,
+            out_group=ofproto.OFPG_ANY,
+            match=match,
+        )
+        datapath.send_msg(mod)
+
+    def _write_srv_client_flows(self, datapath, connection):
+        parser = datapath.ofproto_parser
+
+        c_match = parser.OFPMatch(in_port=connection[c_port], 
+                                  eth_dst=connection[vMAC])
+
+        srv_match = parser.OFPMatch(in_port=connection["srv_port"], 
+                                  eth_dst=connection["c_mac"])
+
+        FIN_match = parser.OFPMatch(tcp_flags=FIN)
+        FINACK_match = parser.OFPMatch(tcp_flags=FINACK)
+        RST_match = parser.OFPMatch(tcp_flags=RST)
+        RSTACK_match = parser.OFPMatch(tcp_flags=RSTACK)
+
+        c_pkt_actions = [parser.OFPActionOutput(connection["srv_port"]),
+                         parser.OFPActionSetField(eth_dst=connection["srv_mac"],
+                                                  ipv4_dst=connection["srv_ip"])]
+
+        srv_pkt_actions = [parser.OFPActionOutput(connection["c_port"]),
+                           parser.OFPActionSetField(eth_dst=connection["c_mac"],
+                                                    ipv4_dst=connection["c_ip"])]
+
+        fin_pkt_actions = actions = [parser.OFPActionOutput(ofproto.OFPP_CONTROLLER,
+                                                            ofproto.OFPCML_NO_BUFFER)]
+datapath, match, actions ,priority=0, cookie=0, i_time=0
+
+        self._add_flow(datapath, c_match, c_pkt_actions,
+                       100, conn_id << 5, 50, goto=1, apply_later=True)
+
+        self._add_flow(datapath, srv_match, srv_pkt_actions,
+                       100, conn_id << 5, 50, goto=1, apply_later=True)
+
+        self._add_flow(datapath, FIN_match, fin_pkt_actions,
+                       100, conn_id << 5, 50, table_id=1, apply_later=True)
+
+        self._add_flow(datapath, RST_match, fin_pkt_actions,
+                       100, conn_id << 5, 50, table_id=1, apply_later=True)
+
+        self._add_flow(datapath, FINACK_match, fin_pkt_actions,
+                       100, conn_id << 5, 50, table_id=1, apply_later=True)
+
+        self._add_flow(datapath, RSTACK_match, fin_pkt_actions,
+                       100, conn_id << 5, 50, table_id=1, apply_later=True)
+
+    def _add_connection(self, c_port, c_mac, c_ip):
+        srv_index = self.conn_count % self.srv_count
+
+        srv_mac = self.srv_macs[srv_index]
+        srv_port = self.srv_ports.get(connection["srv_mac"])
+        srv_ip = self.srv_ips[srv_index]
+
+        self.connections[c_mac] = { 
+                                "conn_id": self.conn_count, 
+                                "c_port": c_port,
+                                "c_mac": c_mac,
+                                "c_ip": c_ip,
+                                "srv_port": srv_port,
+                                "srv_mac": srv_mac,
+                                "srv_ip": srv_ip,
+                                "fin_seen": False
+                             }
+        self.conn_count+=1
+        return self.connections[c_mac]
+
+    @set_ev_cls(ofp_event.EventOFPSwitchFeatures, CONFIG_DISPATCHER)
+    def switch_features_handler(self, ev):
+        datapath = ev.msg.datapath
+        ofproto = datapath.ofproto
+        parser = datapath.ofproto_parser
+
+        match_all = parser.OFPMatch()
+        match_vIP = parser.OFPMatch(ipv4_dst=vIP, eth_dst=vMAC)
+        match_vMAC = parser.OFPMatch(eth_dst=vMAC)
+        match_ARP_req = parser.OFPMatch(arp_op=arp.ARP_REQUEST, arp_tpa=vIP)
+
+        actions = [parser.OFPActionOutput(ofproto.OFPP_CONTROLLER,
+                                       ofproto.OFPCML_NO_BUFFER)]
+
+        self._add_flow(datapath, match_all, actions, 0)
+        self._add_flow(datapath, match_vIP, actions, 10)
+        self._add_flow(datapath, match_vMAC, actions, 10)
+        self._add_flow(datapath, match_ARP_req, actions, 10)
+
+        log_msg = "SWITCH-FEATURES HANDLER: ADDED DEFAULT FLOWS"
+        self.logger.info(log_msg)
+
+    @set_ev_cls(ofp_event.EventOFPStateChange, MAIN_DISPATCHER)
+    def send_srv_arps(self, ev):
+        datapath = ev.datapath
+
+        match_ARP_rep = parser.OFPMatch(arp_op=arp.ARP_REPLY, arp_tpa=vIP)
+        actions = [parser.OFPActionOutput(ofproto.OFPP_CONTROLLER,
+                                       ofproto.OFPCML_NO_BUFFER)]
+        for i in range(srv_count):
+            self._arp_exchange(0, self.srv_ips[i], vMAC, vIP, True)
+            self._add_flow(datapath, 10, match_ARP_rep, actions)
+
+    def _arp_exchange(dst_mac, dst_ip, src_mac=vMAC, src_ip=vIP, req=False):
+    @set_ev_cls(ofp_event.EventOFPPacketIn, MAIN_DISPATCHER)
+    def packet_in_handler(self, ev):
+        msg = ev.msg
+        datapath = msg.datapath
+        ofproto = datapath.ofproto
+        parser = datapath.ofproto_parser
+
+        pkt_out = False
+
+        dpid = datapath.id
+        table_id = msg.table_id
+        in_port = msg.match['in_port']
+
+        pkt = packet.Packet(msg.data)
+        src_mac, src_ip, dst_mac, dst_ip, ethertype = self._get_pkt_info(pkt)
+
+        log_msg = "PACKET-IN: PKT from: (%s, %s)"
+        self.logger.info(log_msg, src_mac, src_ip)
+
+        if :
+
+        elif ethertype=ether.ETH_TYPE_ARP and dst_ip = vIP:
+            arp_pkt = pkt.get_protocol(arp.arp)
+
+            if src_ip in self.srv_ips: return
+                log_msg = "--> ARP(VIP) PKT from (%s, %s)"
+                self.logger.info(log_msg, src_mac, src_ip)
+
+                arp_reply = self._arp_exchange(src_mac, src_ip, vMAC, 
+                                               vIP, False):
+
+                out_actions = [parser.OFPActionOutput(in_port)]
+                out_data = arp_reply.data
+                pkt_out = True
+
+                log_msg = "--> ARP reply OUT to (%s, %s)"
+                self.logger.info(log_msg, src_mac, src_ip)
+
+            elif arp_pkt.op_code = arp.ARP_REPLY and src_mac in self.srv_macs:
+                self.srv_ports[src_mac] = in_port
+                self._remove_flow()
+
+                _remove_flow(datapath, match, cookie=0, table_id=0):
+        #client to VIP or VMAC
+        elif (dst_ip == vIP or dst_mac == vMAC) and src_mac not in srv_macs:
+            log_msg = "--> PKT for VIP/VMAC"
+            self.logger.info(log_msg)
+
+            #new connection if no existing
+            connection = self.connections.get(src_mac)
+            if connection is None:
+                connection = self._add_connection(in_port, src_mac, 
+                                            src_ip)
+                log_msg = "--> NEW CONNECTION from: (%s, %s)"
+                self.logger.info(log_msg, src_mac, src_ip)
+            
+            srv_port = self.srv_ports.get(connection["srv_mac"])
+            #flood (out of all ports) if srv port unknown
+            if srv_port is None:
+                out_port = ofproto.OFPP_FLOOD
+
+                log_msg = "--> NO SRV PORT for: (%s, %s) -> FLOODING"
+                self.logger.info(log_msg, src_mac, src_ip)
+            #write flows and packet out to srv if srv port known
+            else:
+                out_port = srv_port
+                self._write_srv_client_flows(datapath, connection)
+
+                log_msg = "--> YES SRV PORT for: (%s, %s) -> WRITING FLOWS"
+                self.logger.info(log_msg, src_mac, src_ip)
+
+            out_actions = [parser.OFPActionOutput(out_port)]
+            out_data = msg.data
+            pkt_out = True
+
+            log_msg = "--> PKT for VIP/VMAC (%s, %s) OUT to SRV"
+            self.logger.info(log_msg, src_mac, src_ip)
+
+        #client ARP for Virtual IP
+        if pkt_out:
+        out = parser.OFPPacketOut(datapath=datapath,
+                                  buffer_id=ofproto.OFP_NO_BUFFER,
+                                  in_port=in_port, actions=out_actions,
+                                  data=out_data)
+        datapath.send_msg(out)

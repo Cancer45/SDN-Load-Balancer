@@ -43,6 +43,8 @@ class LoadBalancer(app_manager.OSKenApp):
         # closed connections, kept to deliver the last ACK / retransmits
         self.closed = {}
         self.conn_count = 0
+        # servers whose switch port went down (removed from round robin)
+        self.down_macs = set()
 
     def _get_pkt_info(self, pkt):
         eth_pkt = pkt.get_protocol(ethernet.ethernet)
@@ -207,7 +209,12 @@ class LoadBalancer(app_manager.OSKenApp):
 
     def _add_connection(self, key, c_port):
         c_mac, c_ip, c_tport, s_tport = key
-        srv_index = self.conn_count % self.srv_count
+        # round robin over the servers that are still up
+        live = [i for i in range(self.srv_count)
+                if self.srv_macs[i] not in self.down_macs]
+        if not live:
+            return None
+        srv_index = live[self.conn_count % len(live)]
 
         srv_mac = self.srv_macs[srv_index]
         srv_ip = self.srv_ips[srv_index]
@@ -262,6 +269,7 @@ class LoadBalancer(app_manager.OSKenApp):
         self.srv_ports.clear()
         self.connections.clear()
         self.closed.clear()
+        self.down_macs.clear()
 
         match_all = parser.OFPMatch()
         match_vIP = parser.OFPMatch(eth_type=ether.ETH_TYPE_IP, ipv4_dst=vIP)
@@ -281,6 +289,41 @@ class LoadBalancer(app_manager.OSKenApp):
 
         log_msg = "SWITCH-FEATURES HANDLER: ADDED DEFAULT FLOWS"
         self.logger.info(log_msg)
+
+    # a server link going down/up (server removed / restored)
+    @set_ev_cls(ofp_event.EventOFPPortStatus, MAIN_DISPATCHER)
+    def port_status_handler(self, ev):
+        msg = ev.msg
+        datapath = msg.datapath
+        ofproto = datapath.ofproto
+        port_no = msg.desc.port_no
+
+        mac = None
+        for m, p in self.srv_ports.items():
+            if p == port_no:
+                mac = m
+        if mac is None:
+            return
+
+        is_down = (msg.reason == ofproto.OFPPR_DELETE or
+                   bool(msg.desc.state & ofproto.OFPPS_LINK_DOWN) or
+                   bool(msg.desc.config & ofproto.OFPPC_PORT_DOWN))
+
+        if is_down and mac not in self.down_macs:
+            # srv_ports keeps the mac->port mapping so "up" can find it
+            self.down_macs.add(mac)
+            # drop flows + state of connections pinned to this server;
+            # the clients' retransmitted SYNs get a live server
+            for key, conn in list(self.connections.items()):
+                if conn["srv_mac"] == mac:
+                    self._remove_flow(datapath, datapath.ofproto_parser.OFPMatch(),
+                                      cookie=conn["cookie"])
+                    self.connections.pop(key)
+            self.logger.info("--> SERVER DOWN: %s (port %s)", mac, port_no)
+        elif not is_down and mac in self.down_macs:
+            self.down_macs.discard(mac)
+            self._send_arp_req(datapath, self.srv_ips[self.srv_macs.index(mac)])
+            self.logger.info("--> SERVER UP: %s", mac)
 
     @set_ev_cls(ofp_event.EventOFPStateChange, MAIN_DISPATCHER)
     def send_srv_arps(self, ev):
@@ -387,6 +430,9 @@ class LoadBalancer(app_manager.OSKenApp):
             if key not in self.connections and (new_syn or not tcp_pkt):
                 self.closed.pop(key, None)
                 connection = self._add_connection(key, in_port)
+                if connection is None:
+                    self.logger.info("--> NO LIVE SERVER, dropping")
+                    return
                 log_msg = "--> NEW CONNECTION from: (%s, %s)"
                 self.logger.info(log_msg, src_mac, src_ip)
 
